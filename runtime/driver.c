@@ -1,3 +1,4 @@
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 
@@ -9,14 +10,33 @@ extern void matmul(
 );
 
 int main() {
-    int N = 4;
-    float A[16], B[16], C[16];
-    for (int i = 0; i < 16; i++) { A[i] = 1.0f; B[i] = 2.0f; C[i] = 0.0f; }
+    const int N = 4;
+    float A[16], B[16], C[16], ref[16];
+    for (int i = 0; i < 16; i++) {
+        A[i] = (float)(i + 1);
+        B[i] = (float)((i * 5) % 7);
+        C[i] = -1.0f;
+    }
+    for (int i = 0; i < N; i++)
+        for (int j = 0; j < N; j++) {
+            float s = 0.0f;
+            for (int k = 0; k < N; k++) s += A[i * N + k] * B[k * N + j];
+            ref[i * N + j] = s;
+        }
     matmul(A, A, 0, 16, 1, B, B, 0, 16, 1, C, C, 0, 16, 1, N);
     printf("Result C:\n");
-    for (int i = 0; i < 4; i++) {
-        for (int j = 0; j < 4; j++) printf("%.1f ", C[i*4+j]);
+    int bad = 0;
+    for (int i = 0; i < N; i++) {
+        for (int j = 0; j < N; j++) {
+            printf("%7.1f ", C[i * N + j]);
+            if (fabsf(C[i * N + j] - ref[i * N + j]) > 1e-4f) bad++;
+        }
         printf("\n");
     }
+    if (bad) {
+        printf("FAIL: %d/16 elements differ\n", bad);
+        return 1;
+    }
+    printf("PASS: matches CPU reference\n");
     return 0;
 }
