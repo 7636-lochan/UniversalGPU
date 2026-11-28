@@ -1,0 +1,124 @@
+	OpCapability Kernel
+	OpCapability Addresses
+	OpCapability Int64
+	OpCapability Int8
+	OpCapability Linkage
+	%1 = OpExtInstImport "OpenCL.std"
+	OpMemoryModel Physical64 OpenCL
+	OpSource OpenCL_CPP 100000
+	OpName %21 "matmul"
+	OpDecorate %21 LinkageAttributes "matmul" Export
+	%2 = OpTypeInt 8 0
+	%3 = OpTypePointer Function %2
+	%4 = OpTypeInt 64 0
+	%5 = OpTypeVoid
+	%6 = OpTypeFunction %5 %3 %3 %4 %4 %4 %3 %3 %4 %4 %4 %3 %3 %4 %4 %4 %4
+	%7 = OpTypeFloat 32
+	%8 = OpTypePointer Function %7
+	%9 = OpTypeBool
+	%10 = OpTypeInt 32 0
+	%11 = OpConstant %10 1
+	%12 = OpTypeArray %4 %11
+	%13 = OpTypeStruct %3 %3 %4 %12 %12
+	%14 = OpConstantNull %7
+	%15 = OpConstantNull %4
+	%16 = OpConstant %4 4
+	%17 = OpConstant %4 1
+	%18 = OpConstant %4 3
+	%19 = OpConstant %4 2
+	%20 = OpUndef %13
+	%21 = OpFunction %5 None %6             ; -- Begin function matmul
+	%22 = OpFunctionParameter %3
+	%23 = OpFunctionParameter %3
+	%24 = OpFunctionParameter %4
+	%25 = OpFunctionParameter %4
+	%26 = OpFunctionParameter %4
+	%27 = OpFunctionParameter %3
+	%28 = OpFunctionParameter %3
+	%29 = OpFunctionParameter %4
+	%30 = OpFunctionParameter %4
+	%31 = OpFunctionParameter %4
+	%32 = OpFunctionParameter %3
+	%33 = OpFunctionParameter %3
+	%34 = OpFunctionParameter %4
+	%35 = OpFunctionParameter %4
+	%36 = OpFunctionParameter %4
+	%37 = OpFunctionParameter %4
+	%95 = OpLabel
+	%38 = OpCompositeInsert %13 %32 %20 0
+	%39 = OpCompositeInsert %13 %33 %38 1
+	%40 = OpCompositeInsert %13 %34 %39 2
+	%41 = OpCompositeInsert %13 %35 %40 3 0
+	%42 = OpCompositeInsert %13 %36 %41 4 0
+	%43 = OpCompositeInsert %13 %27 %20 0
+	%44 = OpCompositeInsert %13 %28 %43 1
+	%45 = OpCompositeInsert %13 %29 %44 2
+	%46 = OpCompositeInsert %13 %30 %45 3 0
+	%47 = OpCompositeInsert %13 %31 %46 4 0
+	%48 = OpCompositeInsert %13 %22 %20 0
+	%49 = OpCompositeInsert %13 %23 %48 1
+	%50 = OpCompositeInsert %13 %24 %49 2
+	%51 = OpCompositeInsert %13 %25 %50 3 0
+	%52 = OpCompositeInsert %13 %26 %51 4 0
+	%53 = OpIMul %4 %37 %37
+	%54 = OpShiftLeftLogical %4 %37 %19
+	OpBranch %96
+	%96 = OpLabel
+	%55 = OpPhi %4 %56 %97 %15 %95
+	%57 = OpSLessThan %9 %55 %53
+	OpBranchConditional %57 %98 %99
+	%99 = OpLabel
+	OpReturn
+	%98 = OpLabel
+	%58 = OpSDiv %4 %55 %37
+	%59 = OpSDiv %4 %58 %19
+	%60 = OpSRem %4 %58 %19
+	%61 = OpIMul %4 %59 %19
+	%62 = OpIAdd %4 %61 %60
+	%63 = OpSLessThan %9 %62 %37
+	OpBranchConditional %63 %100 %97
+	%100 = OpLabel
+	%64 = OpSRem %4 %55 %37
+	%65 = OpSDiv %4 %64 %19
+	%66 = OpSRem %4 %64 %19
+	%67 = OpIMul %4 %65 %19
+	%68 = OpIAdd %4 %67 %66
+	%69 = OpShiftLeftLogical %4 %65 %18
+	%70 = OpShiftLeftLogical %4 %66 %19
+	%71 = OpIAdd %4 %69 %70
+	%72 = OpIMul %4 %54 %62
+	OpBranch %101
+	%101 = OpLabel
+	%73 = OpPhi %4 %74 %102 %72 %100
+	%75 = OpPhi %4 %76 %102 %71 %100
+	%77 = OpPhi %4 %78 %102 %15 %100
+	%79 = OpPhi %7 %80 %102 %14 %100
+	%81 = OpSLessThan %9 %77 %37
+	OpBranchConditional %81 %102 %103
+	%103 = OpLabel
+	%82 = OpIMul %4 %62 %37
+	%83 = OpIAdd %4 %82 %68
+	%84 = OpCompositeExtract %8 %42 1
+	%85 = OpInBoundsPtrAccessChain %8 %84 %83
+	OpStore %85 %79 Aligned 4
+	OpBranch %97
+	%97 = OpLabel
+	%56 = OpIAdd %4 %55 %17
+	OpBranch %96
+	%102 = OpLabel
+	%86 = OpCompositeExtract %3 %52 1
+	%87 = OpPtrAccessChain %3 %86 %73
+	%88 = OpBitcast %8 %87
+	%89 = OpLoad %7 %88 Aligned 4
+	%90 = OpCompositeExtract %3 %47 1
+	%91 = OpPtrAccessChain %3 %90 %75
+	%92 = OpBitcast %8 %91
+	%93 = OpLoad %7 %92 Aligned 4
+	%94 = OpFMul %7 %89 %93
+	%80 = OpFAdd %7 %79 %94
+	%78 = OpIAdd %4 %77 %17
+	%76 = OpIAdd %4 %75 %54
+	%74 = OpIAdd %4 %73 %16
+	OpBranch %101
+	OpFunctionEnd
+                                        ; -- End function

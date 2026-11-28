@@ -1,0 +1,13 @@
+/home/lochan/ugpu/frontend/build/CMakeFiles/intrinsics_gen.dir
+/home/lochan/ugpu/frontend/build/CMakeFiles/vt_gen.dir
+/home/lochan/ugpu/frontend/build/CMakeFiles/omp_gen.dir
+/home/lochan/ugpu/frontend/build/CMakeFiles/acc_gen.dir
+/home/lochan/ugpu/frontend/build/CMakeFiles/target_parser_gen.dir
+/home/lochan/ugpu/frontend/build/CMakeFiles/clang-tablegen-targets.dir
+/home/lochan/ugpu/frontend/build/CMakeFiles/mlir-tablegen-targets.dir
+/home/lochan/ugpu/frontend/build/CMakeFiles/mlir-headers.dir
+/home/lochan/ugpu/frontend/build/CMakeFiles/mlir-generic-headers.dir
+/home/lochan/ugpu/frontend/build/CMakeFiles/mlir-doc.dir
+/home/lochan/ugpu/frontend/build/CMakeFiles/cuda-launch-parser.dir
+/home/lochan/ugpu/frontend/build/CMakeFiles/edit_cache.dir
+/home/lochan/ugpu/frontend/build/CMakeFiles/rebuild_cache.dir

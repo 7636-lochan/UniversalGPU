@@ -1,0 +1,7 @@
+{
+	"InstallScripts" : 
+	[
+		"/home/lochan/ugpu/frontend/build/cmake_install.cmake"
+	],
+	"Parallel" : false
+}

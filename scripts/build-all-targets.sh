@@ -13,7 +13,7 @@ BUILD_DIR="/tmp/ugpu_build_$$"
 mkdir -p "$BUILD_DIR"
 
 echo "=== Compiling $INPUT ==="
-cd ~/ugpu/frontend/build
+cd ~/ugpu/compiler/build
 ./cuda-launch-parser "$INPUT" -- > "$BUILD_DIR/$BASENAME.mlir"
 
 echo "=== Lowering MLIR to LLVM IR ==="

@@ -6,7 +6,7 @@ echo "======================================"
 
 # 1. Build the Compiler Frontend
 echo "[1/2] Building Clang AST Parser..."
-cd ~/ugpu/frontend/build
+cd ~/ugpu/compiler/build
 make
 if [ $? -ne 0 ]; then
     echo "Error: Compiler build failed."
