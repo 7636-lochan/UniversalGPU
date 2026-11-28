@@ -12,3 +12,10 @@ __pycache__/
 .vscode/
 .idea/
 *.swp
+compiler/build/
+runtime/*.so*
+runtime/libcuda.so.1
+runtime/run_spirv
+runtime/test_app
+runtime/test_cublas
+runtime/test_matmul
