@@ -416,6 +416,19 @@ void dumpStmtAsMLIR(Stmt *S, CudaLauncher &L, raw_ostream &OS) {
             OS << "      " << v << " = arith.addf " << mul << ", " << op(2, "%f0") << " : f32\n";
             return;
         }
+        if (asmStr.find("rcp.approx.f32") != std::string::npos) { OS << "      // PTX_RCP\n"; return; }
+        if (asmStr.find("sqrt.rn.f32") != std::string::npos) { OS << "      // PTX_SQRT\n"; return; }
+        if (asmStr.find("ex2.approx.f32") != std::string::npos) { OS << "      // PTX_EX2\n"; return; }
+        if (asmStr.find("lg2.approx.f32") != std::string::npos) { OS << "      // PTX_LG2\n"; return; }
+        if (asmStr.find("popc.b32") != std::string::npos) { OS << "      // PTX_POPC\n"; return; }
+        if (asmStr.find("clz.b32") != std::string::npos) { OS << "      // PTX_CLZ\n"; return; }
+        if (asmStr.find("vote.ballot") != std::string::npos) { OS << "      // PTX_VOTE_BALLOT\n"; return; }
+        if (asmStr.find("vote.any") != std::string::npos) { OS << "      // PTX_VOTE_ANY\n"; return; }
+        if (asmStr.find("vote.all") != std::string::npos) { OS << "      // PTX_VOTE_ALL\n"; return; }
+        if (asmStr.find("ld.global.nc") != std::string::npos) { OS << "      // PTX_LD_GLOBAL_NC\n"; return; }
+        if (asmStr.find("ld.global.cg") != std::string::npos) { OS << "      // PTX_LD_GLOBAL_CG\n"; return; }
+        if (asmStr.find("st.global.wb") != std::string::npos) { OS << "      // PTX_ST_GLOBAL_WB\n"; return; }
+        if (asmStr.find("st.global.cs") != std::string::npos) { OS << "      // PTX_ST_GLOBAL_CS\n"; return; }
         OS << "      // PTX_UNSUPPORTED\n";
         return;
     }
