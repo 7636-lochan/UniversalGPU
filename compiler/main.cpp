@@ -406,8 +406,14 @@ void dumpStmtAsMLIR(Stmt *S, CudaLauncher &L, raw_ostream &OS) {
             return i < (int)operands.size() ? operands[i] : fallback;
         };
         std::string v = "%" + std::to_string(TempVarCounter++);
+
+        // Lifting PTX to MLIR
         if (asmStr.find("bar.sync") != std::string::npos) {
             OS << "      gpu.barrier\n";
+            return;
+        }
+        if (asmStr.find("shfl.sync.down") != std::string::npos) {
+            OS << "      " << v << " = nvvm.shfl.sync.down 0xffffffff, " << op(0, "%zero") << ", " << op(1, "%c1") << " : f32\n";
             return;
         }
         if (asmStr.find("fma.rn.f32") != std::string::npos) {
@@ -416,20 +422,35 @@ void dumpStmtAsMLIR(Stmt *S, CudaLauncher &L, raw_ostream &OS) {
             OS << "      " << v << " = arith.addf " << mul << ", " << op(2, "%f0") << " : f32\n";
             return;
         }
-        if (asmStr.find("rcp.approx.f32") != std::string::npos) { OS << "      // PTX_RCP\n"; return; }
-        if (asmStr.find("sqrt.rn.f32") != std::string::npos) { OS << "      // PTX_SQRT\n"; return; }
-        if (asmStr.find("ex2.approx.f32") != std::string::npos) { OS << "      // PTX_EX2\n"; return; }
-        if (asmStr.find("lg2.approx.f32") != std::string::npos) { OS << "      // PTX_LG2\n"; return; }
-        if (asmStr.find("popc.b32") != std::string::npos) { OS << "      // PTX_POPC\n"; return; }
-        if (asmStr.find("clz.b32") != std::string::npos) { OS << "      // PTX_CLZ\n"; return; }
-        if (asmStr.find("vote.ballot") != std::string::npos) { OS << "      // PTX_VOTE_BALLOT\n"; return; }
-        if (asmStr.find("vote.any") != std::string::npos) { OS << "      // PTX_VOTE_ANY\n"; return; }
-        if (asmStr.find("vote.all") != std::string::npos) { OS << "      // PTX_VOTE_ALL\n"; return; }
-        if (asmStr.find("ld.global.nc") != std::string::npos) { OS << "      // PTX_LD_GLOBAL_NC\n"; return; }
-        if (asmStr.find("ld.global.cg") != std::string::npos) { OS << "      // PTX_LD_GLOBAL_CG\n"; return; }
-        if (asmStr.find("st.global.wb") != std::string::npos) { OS << "      // PTX_ST_GLOBAL_WB\n"; return; }
-        if (asmStr.find("st.global.cs") != std::string::npos) { OS << "      // PTX_ST_GLOBAL_CS\n"; return; }
-        OS << "      // PTX_UNSUPPORTED\n";
+        if (asmStr.find("popc.b32") != std::string::npos) {
+            OS << "      " << v << " = math.ctpop " << op(0, "%c0") << " : i32\n";
+            return;
+        }
+        if (asmStr.find("clz.b32") != std::string::npos) {
+            OS << "      " << v << " = math.ctlz " << op(0, "%c0") << " : i32\n";
+            return;
+        }
+        if (asmStr.find("rcp.approx.f32") != std::string::npos) {
+            OS << "      " << v << " = arith.divf %f1, " << op(0, "%f0") << " : f32\n";
+            return;
+        }
+        if (asmStr.find("sqrt.rn.f32") != std::string::npos) {
+            OS << "      " << v << " = math.sqrt " << op(0, "%f0") << " : f32\n";
+            return;
+        }
+        if (asmStr.find("ex2.approx.f32") != std::string::npos) {
+            OS << "      " << v << " = math.exp2 " << op(0, "%f0") << " : f32\n";
+            return;
+        }
+        if (asmStr.find("lg2.approx.f32") != std::string::npos) {
+            OS << "      " << v << " = math.log2 " << op(0, "%f0") << " : f32\n";
+            return;
+        }
+        if (asmStr.find("setp.lt.f32") != std::string::npos) {
+            OS << "      " << v << " = arith.cmpf olt, " << op(0, "%f0") << ", " << op(1, "%f0") << " : f32\n";
+            return;
+        }
+        OS << "      // PTX_UNSUPPORTED: " << asmStr.substr(0, 40) << "\n";
         return;
     }
 
@@ -535,7 +556,6 @@ void dumpStmtAsMLIR(Stmt *S, CudaLauncher &L, raw_ostream &OS) {
         return;
     }
 
-    // FIX: For loop with accumulation (sum += ...)
     if (auto *For = dyn_cast<ForStmt>(S)) {
         std::string UB = "%N";
         if (const Expr *C = For->getCond())
@@ -554,7 +574,6 @@ void dumpStmtAsMLIR(Stmt *S, CudaLauncher &L, raw_ostream &OS) {
         std::string ivName = "%iv_" + std::to_string(LoopCounter++);
         L.declare("k", ivName, "index", false);
         L.declare("iv", ivName, "index", false);
-        // Do NOT declare "i" here — it is declared outside the loop
         
         if (!accVar.empty()) {
             std::string init = "%init_" + accVar;
@@ -597,7 +616,8 @@ public:
 
         std::string buffer;
         llvm::raw_string_ostream BufOS(buffer);
-        // Keep counters global so SSA values are unique across all functions
+        TempVarCounter = 0;
+        LoopCounter = 0;
         
         BufOS << "  func.func @" << kernelName << "(";
         CudaLauncher L(BufOS);
