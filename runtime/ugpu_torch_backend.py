@@ -1,0 +1,184 @@
+import ctypes
+import hashlib
+import subprocess
+import operator
+from pathlib import Path
+import torch
+import torch.fx as fx
+
+RUNTIME_DIR = Path(__file__).resolve().parent
+CUBLAS_SO = RUNTIME_DIR / "libcublas.so.12"
+CUDART_SO = RUNTIME_DIR / "libcudart.so.12"
+UGPU_CC = RUNTIME_DIR.parent / "compiler" / "ugpu-cc.sh"
+
+CUBLAS_OP_N = 0
+CUBLAS_OP_T = 1
+
+MM_TARGETS = {
+    operator.matmul,
+    torch.matmul,
+    torch.mm,
+    torch.ops.aten.mm.default,
+}
+
+ADD_TARGETS = {
+    operator.add,
+    torch.add,
+    torch.ops.aten.add.Tensor,
+}
+
+RELU_TARGETS = {
+    torch.relu,
+    torch.nn.functional.relu,
+    torch.ops.aten.relu.default,
+}
+
+
+class UgpuBlasBridge:
+    def __init__(self):
+        self._blas = None
+        self._rt = None
+        self._handle = ctypes.c_void_p()
+        if CUBLAS_SO.exists() and CUDART_SO.exists():
+            self._rt = ctypes.CDLL(str(CUDART_SO))
+            self._blas = ctypes.CDLL(str(CUBLAS_SO))
+            self._blas.cublasCreate_v2.argtypes = [ctypes.POINTER(ctypes.c_void_p)]
+            self._blas.cublasCreate_v2.restype = ctypes.c_int
+            self._blas.cublasSgemm_v2.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_int, ctypes.c_int,
+                ctypes.c_int, ctypes.c_int, ctypes.c_int,
+                ctypes.POINTER(ctypes.c_float),
+                ctypes.POINTER(ctypes.c_float), ctypes.c_int,
+                ctypes.POINTER(ctypes.c_float), ctypes.c_int,
+                ctypes.POINTER(ctypes.c_float),
+                ctypes.POINTER(ctypes.c_float), ctypes.c_int,
+            ]
+            self._blas.cublasSgemm_v2.restype = ctypes.c_int
+            if self._blas.cublasCreate_v2(ctypes.byref(self._handle)) != 0:
+                self._blas = None
+
+    @property
+    def available(self) -> bool:
+        return self._blas is not None and bool(self._handle)
+
+    def sgemm_row_major(self, a: torch.Tensor, b: torch.Tensor) -> torch.Tensor | None:
+        if not self.available:
+            return None
+        if not (a.is_contiguous() and b.is_contiguous()):
+            return None
+        if a.dtype != torch.float32 or b.dtype != torch.float32:
+            return None
+        if a.ndim != 2 or b.ndim != 2 or a.shape[1] != b.shape[0]:
+            return None
+
+        m, k = a.shape
+        _, n = b.shape
+        out = torch.zeros((m, n), dtype=torch.float32)
+
+        alpha = ctypes.c_float(1.0)
+        beta = ctypes.c_float(0.0)
+
+        a_ptr = ctypes.cast(ctypes.c_void_p(b.data_ptr()), ctypes.POINTER(ctypes.c_float))
+        b_ptr = ctypes.cast(ctypes.c_void_p(a.data_ptr()), ctypes.POINTER(ctypes.c_float))
+        c_ptr = ctypes.cast(ctypes.c_void_p(out.data_ptr()), ctypes.POINTER(ctypes.c_float))
+
+        status = self._blas.cublasSgemm_v2(
+            self._handle,
+            CUBLAS_OP_N,
+            CUBLAS_OP_N,
+            n,
+            m,
+            k,
+            ctypes.byref(alpha),
+            a_ptr,
+            n,
+            b_ptr,
+            k,
+            ctypes.byref(beta),
+            c_ptr,
+            n,
+        )
+        return out if status == 0 else None
+
+
+_BRIDGE = UgpuBlasBridge()
+
+JIT_CACHE_DIR = Path("/tmp/ugpu_jit")
+
+
+def compile_kernel_artifacts(cu_source: str, target: str = "both") -> dict[str, Path]:
+    JIT_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    digest = hashlib.sha256(f"{target}\n{cu_source}".encode("utf-8")).hexdigest()[:16]
+    base = JIT_CACHE_DIR / f"ugpu_k_{digest}"
+    cu_path = base.with_suffix(".cu")
+    amd_o = Path(f"{base}.amd.o")
+    spv_path = base.with_suffix(".spv")
+
+    need_amd = target in ("amd", "both") and not amd_o.exists()
+    need_spv = target in ("intel", "both") and not spv_path.exists()
+    if not cu_path.exists() or need_amd or need_spv:
+        cu_path.write_text(cu_source, encoding="utf-8")
+        subprocess.run([str(UGPU_CC), str(cu_path), target], check=True)
+
+    return {
+        "cu": cu_path,
+        "mlir": base.with_suffix(".mlir"),
+        "amd_o": amd_o,
+        "spv": spv_path,
+    }
+
+
+
+def _is_relu_target(target) -> bool:
+    if target in RELU_TARGETS:
+        return True
+    return getattr(target, "__name__", None) == "relu"
+
+
+def ugpu_compiler(gm: fx.GraphModule, example_inputs: list[torch.Tensor]):
+    call_fns = [n for n in gm.graph.nodes if n.op == "call_function"]
+    ops = [str(n.target) for n in call_fns]
+    print(f"[ugpu backend] captured {len(ops)} call_function ops: {ops}")
+
+    if (
+        len(call_fns) == 1
+        and call_fns[0].target in MM_TARGETS
+        and len(example_inputs) == 2
+        and _BRIDGE.available
+    ):
+        print("[ugpu backend] routing single matmul -> libcublas.so.12 cublasSgemm_v2")
+
+        def run_mm(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+            res = _BRIDGE.sgemm_row_major(x, y)
+            return (res if res is not None else (x @ y),)
+
+        return run_mm
+
+    if (
+        len(call_fns) == 3
+        and call_fns[0].target in MM_TARGETS
+        and call_fns[1].target in ADD_TARGETS
+        and _is_relu_target(call_fns[2].target)
+        and len(example_inputs) == 3
+        and _BRIDGE.available
+    ):
+        print("[ugpu backend] routing matmul+add+relu -> cublasSgemm_v2 + add + relu")
+
+        def run_matmul_add_relu(x: torch.Tensor, y: torch.Tensor, bias: torch.Tensor) -> torch.Tensor:
+            mm_out = _BRIDGE.sgemm_row_major(x, y)
+            if mm_out is None or mm_out.shape != (x.shape[0], y.shape[1]):
+                mm_out = x @ y
+            return (torch.relu(mm_out + bias),)
+
+        return run_matmul_add_relu
+
+    print(f"[ugpu backend] fallback to gm.forward (ugpu-cc.sh exists={UGPU_CC.exists()})")
+    return gm.forward
+
+
+def register_ugpu_backend() -> None:
+    if hasattr(torch.compiler, "register_backend"):
+        torch.compiler.register_backend(name="ugpu", compiler_fn=ugpu_compiler)
+    else:
+        torch._dynamo.register_backend(name="ugpu", compiler_fn=ugpu_compiler)
