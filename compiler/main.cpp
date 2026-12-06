@@ -407,6 +407,17 @@ std::string translateExpr(const Expr *E, CudaLauncher &L) {
         }
     }
 
+    if (const auto *CO = dyn_cast<ConditionalOperator>(E)) {
+        std::string cond = translateExpr(CO->getCond(), L);
+        std::string trueVal = translateExpr(CO->getTrueExpr(), L);
+        std::string falseVal = translateExpr(CO->getFalseExpr(), L);
+        std::string ty = exprType(CO);
+        std::string res = "%" + std::to_string(TempVarCounter++);
+        L.OS << "      " << res << " = arith.select " << cond << ", "
+             << trueVal << ", " << falseVal << " : " << ty << "\n";
+        return res;
+    }
+
     return "";
 }
 

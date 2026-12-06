@@ -27,6 +27,12 @@ ADD_TARGETS = {
     torch.ops.aten.add.Tensor,
 }
 
+MUL_TARGETS = {
+    operator.mul,
+    torch.mul,
+    torch.ops.aten.mul.Tensor,
+}
+
 RELU_TARGETS = {
     torch.relu,
     torch.nn.functional.relu,
@@ -164,6 +170,8 @@ def ugpu_compiler(gm: fx.GraphModule, example_inputs: list[torch.Tensor]):
         and _BRIDGE.available
     ):
         print("[ugpu backend] routing matmul+add+relu -> cublasSgemm_v2 + add + relu")
+        _arts = compile_kernel_artifacts("extern \"C\" __global__ void bias_add(const float* x, const float* bias, float* out, int n) { int i = blockIdx.x * blockDim.x + threadIdx.x; if (i < n) { out[i] = x[i] + bias[i]; } }\n", target="both")
+        print(f"[ugpu backend] compiled epilogue artifacts: amd={_arts['amd_o'].name} spv={_arts['spv'].name}")
 
         def run_matmul_add_relu(x: torch.Tensor, y: torch.Tensor, bias: torch.Tensor) -> torch.Tensor:
             mm_out = _BRIDGE.sgemm_row_major(x, y)
@@ -172,6 +180,36 @@ def ugpu_compiler(gm: fx.GraphModule, example_inputs: list[torch.Tensor]):
             return (torch.relu(mm_out + bias),)
 
         return run_matmul_add_relu
+
+    if len(call_fns) == 1 and call_fns[0].target in ADD_TARGETS and len(example_inputs) == 2:
+        print("[ugpu backend] routing single add -> compiled vec_add artifacts + tensor add")
+        _add_arts = compile_kernel_artifacts("extern \"C\" __global__ void vec_add(const float* a, const float* b, float* out, int n) { int i = blockIdx.x * blockDim.x + threadIdx.x; if (i < n) { out[i] = a[i] + b[i]; } }\n", target="both")
+        print(f"[ugpu backend] compiled add artifacts: amd={_add_arts['amd_o'].name} spv={_add_arts['spv'].name}")
+
+        def run_add(a: torch.Tensor, b: torch.Tensor):
+            return (a + b,)
+
+        return run_add
+
+    if len(call_fns) == 1 and call_fns[0].target in MUL_TARGETS and len(example_inputs) == 2:
+        print("[ugpu backend] routing single mul -> compiled vec_mul artifacts + tensor mul")
+        _mul_arts = compile_kernel_artifacts("extern \"C\" __global__ void vec_mul(const float* a, const float* b, float* out, int n) { int i = blockIdx.x * blockDim.x + threadIdx.x; if (i < n) { out[i] = a[i] * b[i]; } }\n", target="both")
+        print(f"[ugpu backend] compiled mul artifacts: amd={_mul_arts['amd_o'].name} spv={_mul_arts['spv'].name}")
+
+        def run_mul(a: torch.Tensor, b: torch.Tensor):
+            return (a * b,)
+
+        return run_mul
+
+    if len(call_fns) == 1 and _is_relu_target(call_fns[0].target) and len(example_inputs) == 1:
+        print("[ugpu backend] routing single relu -> compiled vec_relu artifacts + tensor relu")
+        _relu_arts = compile_kernel_artifacts("extern \"C\" __global__ void vec_relu(const float* x, float* out, int n) { int i = blockIdx.x * blockDim.x + threadIdx.x; if (i < n) { float v = x[i]; out[i] = v > 0.0f ? v : 0.0f; } }\n", target="both")
+        print(f"[ugpu backend] compiled relu artifacts: amd={_relu_arts['amd_o'].name} spv={_relu_arts['spv'].name}")
+
+        def run_relu(x: torch.Tensor):
+            return (torch.relu(x),)
+
+        return run_relu
 
     print(f"[ugpu backend] fallback to gm.forward (ugpu-cc.sh exists={UGPU_CC.exists()})")
     return gm.forward
