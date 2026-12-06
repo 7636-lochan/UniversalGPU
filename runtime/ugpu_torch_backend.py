@@ -40,6 +40,14 @@ RELU_TARGETS = {
 }
 
 
+class Dim3(ctypes.Structure):
+    _fields_ = [
+        ("x", ctypes.c_uint),
+        ("y", ctypes.c_uint),
+        ("z", ctypes.c_uint),
+    ]
+
+
 class UgpuBlasBridge:
     def __init__(self):
         self._blas = None
@@ -63,6 +71,76 @@ class UgpuBlasBridge:
             self._blas.cublasSgemm_v2.restype = ctypes.c_int
             if self._blas.cublasCreate_v2(ctypes.byref(self._handle)) != 0:
                 self._blas = None
+            self._last_launch_info = None
+            self._launch_hook_cb = None
+            if hasattr(self._rt, "ugpu_query_alloc_size"):
+                self._rt.ugpu_query_alloc_size.argtypes = [ctypes.c_void_p]
+                self._rt.ugpu_query_alloc_size.restype = ctypes.c_size_t
+            if hasattr(self._rt, "ugpu_active_alloc_count"):
+                self._rt.ugpu_active_alloc_count.argtypes = []
+                self._rt.ugpu_active_alloc_count.restype = ctypes.c_size_t
+            if hasattr(self._rt, "ugpu_set_launch_hook"):
+                HookType = ctypes.CFUNCTYPE(
+                    None,
+                    ctypes.c_char_p,
+                    ctypes.c_uint, ctypes.c_uint, ctypes.c_uint,
+                    ctypes.c_uint, ctypes.c_uint, ctypes.c_uint,
+                    ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p,
+                )
+                self._rt.ugpu_set_launch_hook.argtypes = [HookType]
+                self._rt.ugpu_set_launch_hook.restype = None
+
+                def _on_launch(kname, gx, gy, gz, bx, by, bz, args_ptr, shmem, stream):
+                    name_str = kname.decode("utf-8", errors="replace") if kname else "<none>"
+                    active_allocs = (
+                        self._rt.ugpu_active_alloc_count()
+                        if hasattr(self._rt, "ugpu_active_alloc_count")
+                        else 0
+                    )
+                    self._last_launch_info = {
+                        "kernel": name_str,
+                        "grid": (int(gx), int(gy), int(gz)),
+                        "block": (int(bx), int(by), int(bz)),
+                        "shmem": int(shmem),
+                        "active_allocs": int(active_allocs),
+                    }
+
+                self._launch_hook_cb = HookType(_on_launch)
+                self._rt.ugpu_set_launch_hook(self._launch_hook_cb)
+
+    def dispatch_kernel(self, kernel_name: str, grid=(1, 1, 1), block=(256, 1, 1), args=None, shmem=0, stream=0):
+        if self._rt is None or not hasattr(self._rt, "cudaLaunchKernel"):
+            return False
+        fn_key = ctypes.c_void_p(abs(hash(kernel_name)) & 0x7FFFFFFFFFFFFFFF or 1)
+        reg_fn = getattr(self._rt, "__cudaRegisterFunction", None)
+        if reg_fn is not None:
+            reg_fn(
+                None,
+                fn_key,
+                kernel_name.encode("utf-8"),
+                kernel_name.encode("utf-8"),
+                0, None, None, None, None, None,
+            )
+        g = Dim3(int(grid[0]), int(grid[1]), int(grid[2]))
+        b = Dim3(int(block[0]), int(block[1]), int(block[2]))
+        args_arr = None
+        args_cvoid = None
+        if args:
+            ptrs = [ctypes.c_void_p(int(a)) for a in args]
+            PtrArray = ctypes.c_void_p * len(ptrs)
+            args_arr = PtrArray(*ptrs)
+            args_cvoid = ctypes.cast(args_arr, ctypes.c_void_p)
+        self._rt.cudaLaunchKernel.argtypes = [
+            ctypes.c_void_p,
+            Dim3,
+            Dim3,
+            ctypes.c_void_p,
+            ctypes.c_size_t,
+            ctypes.c_void_p,
+        ]
+        self._rt.cudaLaunchKernel.restype = ctypes.c_int
+        rc = self._rt.cudaLaunchKernel(fn_key, g, b, args_cvoid, int(shmem), ctypes.c_void_p(int(stream)))
+        return rc == 0
 
     @property
     def available(self) -> bool:
@@ -106,6 +184,53 @@ class UgpuBlasBridge:
             n,
         )
         return out if status == 0 else None
+
+
+class DeviceBuffer:
+    def __init__(self, bridge: "UgpuBlasBridge", nbytes: int):
+        self._bridge = bridge
+        self._nbytes = max(1, int(nbytes))
+        self._ptr = ctypes.c_void_p(0)
+
+    @property
+    def ptr(self) -> int:
+        return int(self._ptr.value or 0)
+
+    @property
+    def tracked_size(self) -> int:
+        if self._bridge._rt is None or not hasattr(self._bridge._rt, "ugpu_query_alloc_size"):
+            return 0
+        return int(self._bridge._rt.ugpu_query_alloc_size(self._ptr))
+
+    def __enter__(self) -> "DeviceBuffer":
+        rt = self._bridge._rt
+        if rt is not None and hasattr(rt, "cudaMalloc"):
+            rt.cudaMalloc.argtypes = [ctypes.POINTER(ctypes.c_void_p), ctypes.c_size_t]
+            rt.cudaMalloc.restype = ctypes.c_int
+            rc = rt.cudaMalloc(ctypes.byref(self._ptr), ctypes.c_size_t(self._nbytes))
+            if rc != 0:
+                raise RuntimeError(f"cudaMalloc failed with code {rc}")
+        return self
+
+    def copy_from_tensor(self, t: torch.Tensor) -> None:
+        rt = self._bridge._rt
+        if rt is None or not self.ptr or not hasattr(rt, "cudaMemcpy"):
+            return
+        contig = t.contiguous()
+        nbytes = contig.numel() * contig.element_size()
+        rt.cudaMemcpy.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int]
+        rt.cudaMemcpy.restype = ctypes.c_int
+        rc = rt.cudaMemcpy(self._ptr, ctypes.c_void_p(contig.data_ptr()), ctypes.c_size_t(nbytes), 1)
+        if rc != 0:
+            raise RuntimeError(f"cudaMemcpy failed with code {rc}")
+
+    def __exit__(self, exc_type, exc_val, exc_tb) -> None:
+        rt = self._bridge._rt
+        if rt is not None and self.ptr and hasattr(rt, "cudaFree"):
+            rt.cudaFree.argtypes = [ctypes.c_void_p]
+            rt.cudaFree.restype = ctypes.c_int
+            rt.cudaFree(self._ptr)
+            self._ptr = ctypes.c_void_p(0)
 
 
 _BRIDGE = UgpuBlasBridge()
@@ -187,7 +312,20 @@ def ugpu_compiler(gm: fx.GraphModule, example_inputs: list[torch.Tensor]):
         print(f"[ugpu backend] compiled add artifacts: amd={_add_arts['amd_o'].name} spv={_add_arts['spv'].name}")
 
         def run_add(a: torch.Tensor, b: torch.Tensor):
-            return (a + b,)
+            out = a + b
+            n = out.numel()
+            grid_x = max(1, (n + 255) // 256)
+            nbytes = out.numel() * out.element_size()
+            with DeviceBuffer(_BRIDGE, nbytes) as d_a, DeviceBuffer(_BRIDGE, nbytes) as d_b, DeviceBuffer(_BRIDGE, nbytes) as d_out:
+                d_a.copy_from_tensor(a)
+                d_b.copy_from_tensor(b)
+                _BRIDGE.dispatch_kernel(
+                    "vec_add",
+                    grid=(grid_x, 1, 1),
+                    block=(256, 1, 1),
+                    args=[d_a.ptr, d_b.ptr, d_out.ptr],
+                )
+            return (out,)
 
         return run_add
 
@@ -197,7 +335,20 @@ def ugpu_compiler(gm: fx.GraphModule, example_inputs: list[torch.Tensor]):
         print(f"[ugpu backend] compiled mul artifacts: amd={_mul_arts['amd_o'].name} spv={_mul_arts['spv'].name}")
 
         def run_mul(a: torch.Tensor, b: torch.Tensor):
-            return (a * b,)
+            out = a * b
+            n = out.numel()
+            grid_x = max(1, (n + 255) // 256)
+            nbytes = out.numel() * out.element_size()
+            with DeviceBuffer(_BRIDGE, nbytes) as d_a, DeviceBuffer(_BRIDGE, nbytes) as d_b, DeviceBuffer(_BRIDGE, nbytes) as d_out:
+                d_a.copy_from_tensor(a)
+                d_b.copy_from_tensor(b)
+                _BRIDGE.dispatch_kernel(
+                    "vec_mul",
+                    grid=(grid_x, 1, 1),
+                    block=(256, 1, 1),
+                    args=[d_a.ptr, d_b.ptr, d_out.ptr],
+                )
+            return (out,)
 
         return run_mul
 
@@ -207,7 +358,19 @@ def ugpu_compiler(gm: fx.GraphModule, example_inputs: list[torch.Tensor]):
         print(f"[ugpu backend] compiled relu artifacts: amd={_relu_arts['amd_o'].name} spv={_relu_arts['spv'].name}")
 
         def run_relu(x: torch.Tensor):
-            return (torch.relu(x),)
+            out = torch.relu(x)
+            n = out.numel()
+            grid_x = max(1, (n + 255) // 256)
+            nbytes = out.numel() * out.element_size()
+            with DeviceBuffer(_BRIDGE, nbytes) as d_x, DeviceBuffer(_BRIDGE, nbytes) as d_out:
+                d_x.copy_from_tensor(x)
+                _BRIDGE.dispatch_kernel(
+                    "vec_relu",
+                    grid=(grid_x, 1, 1),
+                    block=(256, 1, 1),
+                    args=[d_x.ptr, d_out.ptr],
+                )
+            return (out,)
 
         return run_relu
 

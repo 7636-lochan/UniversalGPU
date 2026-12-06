@@ -15,6 +15,17 @@ static std::mutex& kernels_mutex() {
     static auto* mu = new std::mutex();
     return *mu;
 }
+
+static std::map<const void*, size_t>& alloc_map() {
+    static auto* m = new std::map<const void*, size_t>();
+    return *m;
+}
+
+static std::mutex& alloc_mutex() {
+    static auto* mu = new std::mutex();
+    return *mu;
+}
+
 static int g_last_error = 0;
 
 static int fail(int e) { g_last_error = e; return e; }
@@ -133,13 +144,36 @@ struct cudaDeviceProp {
 
 int cudaMalloc(void** p, size_t n) {
     if (!p) return fail(1);
-    *p = malloc(n ? n : 1);
-    return *p ? 0 : fail(2);
+    size_t sz = n ? n : 1;
+    void* ptr = malloc(sz);
+    if (!ptr) return fail(2);
+    {
+        std::lock_guard<std::mutex> lk(alloc_mutex());
+        alloc_map()[ptr] = sz;
+    }
+    *p = ptr;
+    return 0;
 }
 
 int cudaFree(void* p) {
+    if (p) {
+        std::lock_guard<std::mutex> lk(alloc_mutex());
+        alloc_map().erase(p);
+    }
     free(p);
     return 0;
+}
+
+size_t ugpu_query_alloc_size(const void* ptr) {
+    if (!ptr) return 0;
+    std::lock_guard<std::mutex> lk(alloc_mutex());
+    auto it = alloc_map().find(ptr);
+    return it != alloc_map().end() ? it->second : 0;
+}
+
+size_t ugpu_active_alloc_count() {
+    std::lock_guard<std::mutex> lk(alloc_mutex());
+    return alloc_map().size();
 }
 
 int cudaMemcpy(void* dst, const void* src, size_t n, int kind) {
