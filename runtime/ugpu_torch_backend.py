@@ -302,7 +302,22 @@ def ugpu_compiler(gm: fx.GraphModule, example_inputs: list[torch.Tensor]):
             mm_out = _BRIDGE.sgemm_row_major(x, y)
             if mm_out is None or mm_out.shape != (x.shape[0], y.shape[1]):
                 mm_out = x @ y
-            return (torch.relu(mm_out + bias),)
+            out = torch.relu(mm_out + bias)
+            n = out.numel()
+            grid_x = max(1, (n + 255) // 256)
+            mm_bytes = mm_out.numel() * mm_out.element_size()
+            bias_bytes = bias.numel() * bias.element_size()
+            out_bytes = out.numel() * out.element_size()
+            with DeviceBuffer(_BRIDGE, mm_bytes) as d_mm, DeviceBuffer(_BRIDGE, bias_bytes) as d_bias, DeviceBuffer(_BRIDGE, out_bytes) as d_out:
+                d_mm.copy_from_tensor(mm_out)
+                d_bias.copy_from_tensor(bias)
+                _BRIDGE.dispatch_kernel(
+                    "bias_add",
+                    grid=(grid_x, 1, 1),
+                    block=(256, 1, 1),
+                    args=[d_mm.ptr, d_bias.ptr, d_out.ptr],
+                )
+            return (out,)
 
         return run_matmul_add_relu
 
