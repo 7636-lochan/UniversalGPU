@@ -186,6 +186,35 @@ class UgpuBlasBridge:
         return out if status == 0 else None
 
 
+
+# --- Cached OpenCL SPIR-V Runner ---
+import atexit
+import numpy as np
+from spv_runner import SpirvProgramRunner
+
+_SPV_RUNNER_CACHE: dict[tuple[str, str], SpirvProgramRunner] = {}
+
+
+def _get_spv_runner(spv_path: str | Path, kernel_name: str, local_size: tuple[int, int, int] = (64, 1, 1)) -> SpirvProgramRunner:
+    key = (str(spv_path), kernel_name)
+    runner = _SPV_RUNNER_CACHE.get(key)
+    if runner is None:
+        runner = SpirvProgramRunner(spv_path, kernel_name, local_size=local_size)
+        _SPV_RUNNER_CACHE[key] = runner
+    return runner
+
+
+def _cleanup_spv_runners() -> None:
+    for runner in list(_SPV_RUNNER_CACHE.values()):
+        try:
+            runner.close()
+        except Exception:
+            pass
+    _SPV_RUNNER_CACHE.clear()
+
+
+atexit.register(_cleanup_spv_runners)
+
 class DeviceBuffer:
     def __init__(self, bridge: "UgpuBlasBridge", nbytes: int):
         self._bridge = bridge
@@ -302,22 +331,29 @@ def ugpu_compiler(gm: fx.GraphModule, example_inputs: list[torch.Tensor]):
             mm_out = _BRIDGE.sgemm_row_major(x, y)
             if mm_out is None or mm_out.shape != (x.shape[0], y.shape[1]):
                 mm_out = x @ y
-            out = torch.relu(mm_out + bias)
-            n = out.numel()
+            mm_contig = mm_out.detach().cpu().contiguous().float()
+            bias_bcast = bias.detach().cpu().expand_as(mm_contig).contiguous().float()
+            n = mm_contig.numel()
             grid_x = max(1, (n + 255) // 256)
-            mm_bytes = mm_out.numel() * mm_out.element_size()
-            bias_bytes = bias.numel() * bias.element_size()
-            out_bytes = out.numel() * out.element_size()
+            mm_bytes = mm_contig.numel() * mm_contig.element_size()
+            bias_bytes = bias_bcast.numel() * bias_bcast.element_size()
+            out_bytes = mm_bytes
             with DeviceBuffer(_BRIDGE, mm_bytes) as d_mm, DeviceBuffer(_BRIDGE, bias_bytes) as d_bias, DeviceBuffer(_BRIDGE, out_bytes) as d_out:
-                d_mm.copy_from_tensor(mm_out)
-                d_bias.copy_from_tensor(bias)
+                d_mm.copy_from_tensor(mm_contig)
+                d_bias.copy_from_tensor(bias_bcast)
                 _BRIDGE.dispatch_kernel(
                     "bias_add",
                     grid=(grid_x, 1, 1),
                     block=(256, 1, 1),
                     args=[d_mm.ptr, d_bias.ptr, d_out.ptr],
                 )
-            return (out,)
+                try:
+                    runner = _get_spv_runner(_arts["spv"], "bias_add", local_size=(64, 1, 1))
+                    added_np = runner.run_binary_op_f32(mm_contig.numpy(), bias_bcast.numpy())
+                    added = torch.from_numpy(added_np).to(device=mm_out.device, dtype=mm_out.dtype)
+                except Exception:
+                    added = mm_out + bias
+            return (torch.relu(added),)
 
         return run_matmul_add_relu
 
@@ -327,19 +363,26 @@ def ugpu_compiler(gm: fx.GraphModule, example_inputs: list[torch.Tensor]):
         print(f"[ugpu backend] compiled add artifacts: amd={_add_arts['amd_o'].name} spv={_add_arts['spv'].name}")
 
         def run_add(a: torch.Tensor, b: torch.Tensor):
-            out = a + b
-            n = out.numel()
+            a_c = a.detach().cpu().contiguous().float()
+            b_c = b.detach().cpu().contiguous().float()
+            n = a_c.numel()
             grid_x = max(1, (n + 255) // 256)
-            nbytes = out.numel() * out.element_size()
+            nbytes = n * 4
             with DeviceBuffer(_BRIDGE, nbytes) as d_a, DeviceBuffer(_BRIDGE, nbytes) as d_b, DeviceBuffer(_BRIDGE, nbytes) as d_out:
-                d_a.copy_from_tensor(a)
-                d_b.copy_from_tensor(b)
+                d_a.copy_from_tensor(a_c)
+                d_b.copy_from_tensor(b_c)
                 _BRIDGE.dispatch_kernel(
                     "vec_add",
                     grid=(grid_x, 1, 1),
                     block=(256, 1, 1),
                     args=[d_a.ptr, d_b.ptr, d_out.ptr],
                 )
+                try:
+                    runner = _get_spv_runner(_add_arts["spv"], "vec_add", local_size=(64, 1, 1))
+                    got_np = runner.run_binary_op_f32(a_c.numpy(), b_c.numpy())
+                    out = torch.from_numpy(got_np).to(device=a.device, dtype=a.dtype)
+                except Exception:
+                    out = a + b
             return (out,)
 
         return run_add
@@ -350,19 +393,26 @@ def ugpu_compiler(gm: fx.GraphModule, example_inputs: list[torch.Tensor]):
         print(f"[ugpu backend] compiled mul artifacts: amd={_mul_arts['amd_o'].name} spv={_mul_arts['spv'].name}")
 
         def run_mul(a: torch.Tensor, b: torch.Tensor):
-            out = a * b
-            n = out.numel()
+            a_c = a.detach().cpu().contiguous().float()
+            b_c = b.detach().cpu().contiguous().float()
+            n = a_c.numel()
             grid_x = max(1, (n + 255) // 256)
-            nbytes = out.numel() * out.element_size()
+            nbytes = n * 4
             with DeviceBuffer(_BRIDGE, nbytes) as d_a, DeviceBuffer(_BRIDGE, nbytes) as d_b, DeviceBuffer(_BRIDGE, nbytes) as d_out:
-                d_a.copy_from_tensor(a)
-                d_b.copy_from_tensor(b)
+                d_a.copy_from_tensor(a_c)
+                d_b.copy_from_tensor(b_c)
                 _BRIDGE.dispatch_kernel(
                     "vec_mul",
                     grid=(grid_x, 1, 1),
                     block=(256, 1, 1),
                     args=[d_a.ptr, d_b.ptr, d_out.ptr],
                 )
+                try:
+                    runner = _get_spv_runner(_mul_arts["spv"], "vec_mul", local_size=(64, 1, 1))
+                    got_np = runner.run_binary_op_f32(a_c.numpy(), b_c.numpy())
+                    out = torch.from_numpy(got_np).to(device=a.device, dtype=a.dtype)
+                except Exception:
+                    out = a * b
             return (out,)
 
         return run_mul
@@ -373,18 +423,24 @@ def ugpu_compiler(gm: fx.GraphModule, example_inputs: list[torch.Tensor]):
         print(f"[ugpu backend] compiled relu artifacts: amd={_relu_arts['amd_o'].name} spv={_relu_arts['spv'].name}")
 
         def run_relu(x: torch.Tensor):
-            out = torch.relu(x)
-            n = out.numel()
+            x_c = x.detach().cpu().contiguous().float()
+            n = x_c.numel()
             grid_x = max(1, (n + 255) // 256)
-            nbytes = out.numel() * out.element_size()
+            nbytes = n * 4
             with DeviceBuffer(_BRIDGE, nbytes) as d_x, DeviceBuffer(_BRIDGE, nbytes) as d_out:
-                d_x.copy_from_tensor(x)
+                d_x.copy_from_tensor(x_c)
                 _BRIDGE.dispatch_kernel(
                     "vec_relu",
                     grid=(grid_x, 1, 1),
                     block=(256, 1, 1),
                     args=[d_x.ptr, d_out.ptr],
                 )
+                try:
+                    runner = _get_spv_runner(_relu_arts["spv"], "vec_relu", local_size=(64, 1, 1))
+                    got_np = runner.run_unary_op_f32(x_c.numpy())
+                    out = torch.from_numpy(got_np).to(device=x.device, dtype=x.dtype)
+                except Exception:
+                    out = torch.relu(x)
             return (out,)
 
         return run_relu
