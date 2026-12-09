@@ -43,11 +43,13 @@ def main():
 
     fn_add = torch.compile(lambda x, y: x + y, backend="ugpu")
     fn_mul = torch.compile(lambda x, y: x * y, backend="ugpu")
+    fn_sub = torch.compile(lambda x, y: x - y, backend="ugpu")
     fn_relu = torch.compile(lambda x: torch.relu(x), backend="ugpu")
     fn_mm = torch.compile(lambda u, v, w: torch.relu(u @ v + w), backend="ugpu")
 
     _bench_route("add (130,)", fn_add, (a_1d, b_1d), lambda x, y: x + y)
     _bench_route("mul (130,)", fn_mul, (a_1d, b_1d), lambda x, y: x * y)
+    _bench_route("sub (130,)", fn_sub, (a_1d, b_1d), lambda x, y: x - y)
     _bench_route("relu (130,)", fn_relu, (a_1d,), lambda x: torch.relu(x))
 
     x_2d = torch.randn(7, 13, dtype=torch.float32)

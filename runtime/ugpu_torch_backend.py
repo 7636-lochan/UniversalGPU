@@ -33,6 +33,12 @@ MUL_TARGETS = {
     torch.ops.aten.mul.Tensor,
 }
 
+SUB_TARGETS = {
+    operator.sub,
+    torch.sub,
+    torch.ops.aten.sub.Tensor,
+}
+
 RELU_TARGETS = {
     torch.relu,
     torch.nn.functional.relu,
@@ -426,6 +432,37 @@ def ugpu_compiler(gm: fx.GraphModule, example_inputs: list[torch.Tensor]):
             return (out,)
 
         return run_mul
+
+    if len(call_fns) == 1 and call_fns[0].target in SUB_TARGETS and len(example_inputs) == 2:
+        print("[ugpu backend] routing single sub -> compiled vec_sub artifacts + tensor sub")
+        _sub_arts = compile_kernel_artifacts("extern \"C\" __global__ void vec_sub(const float* a, const float* b, float* out, int n) { int i = blockIdx.x * blockDim.x + threadIdx.x; if (i < n) { out[i] = a[i] - b[i]; } }\n", target="both")
+        print(f"[ugpu backend] compiled sub artifacts: amd={_sub_arts['amd_o'].name} spv={_sub_arts['spv'].name}")
+
+        def run_sub(a: torch.Tensor, b: torch.Tensor):
+            a_c = a.detach().cpu().contiguous().float()
+            b_c = b.detach().cpu().contiguous().float()
+            n = a_c.numel()
+            grid_x = max(1, (n + 255) // 256)
+            nbytes = n * 4
+            with DeviceBuffer(_BRIDGE, nbytes) as d_a, DeviceBuffer(_BRIDGE, nbytes) as d_b, DeviceBuffer(_BRIDGE, nbytes) as d_out:
+                d_a.copy_from_tensor(a_c)
+                d_b.copy_from_tensor(b_c)
+                _BRIDGE.dispatch_kernel(
+                    "vec_sub",
+                    grid=(grid_x, 1, 1),
+                    block=(256, 1, 1),
+                    args=[d_a.ptr, d_b.ptr, d_out.ptr],
+                )
+                try:
+                    runner = _get_spv_runner(_sub_arts["spv"], "vec_sub", local_size=(64, 1, 1))
+                    got_np = runner.run_binary_op_f32(a_c.numpy(), b_c.numpy())
+                    out = torch.from_numpy(got_np).to(device=a.device, dtype=a.dtype)
+                except Exception as exc:
+                    _spv_trace(f"spv fallback (vec_sub): {exc}")
+                    out = a - b
+            return (out,)
+
+        return run_sub
 
     if len(call_fns) == 1 and _is_relu_target(call_fns[0].target) and len(example_inputs) == 1:
         print("[ugpu backend] routing single relu -> compiled vec_relu artifacts + tensor relu")
