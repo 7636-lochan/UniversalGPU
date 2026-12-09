@@ -290,6 +290,13 @@ def compile_kernel_artifacts(cu_source: str, target: str = "both") -> dict[str, 
 
 
 
+import os
+
+def _spv_trace(msg: str) -> None:
+    if os.environ.get("UGPU_SPV_TRACE", "").strip().lower() in ("1", "true", "yes", "on"):
+        print(f"[ugpu backend] {msg}")
+
+
 def _is_relu_target(target) -> bool:
     if target in RELU_TARGETS:
         return True
@@ -351,7 +358,8 @@ def ugpu_compiler(gm: fx.GraphModule, example_inputs: list[torch.Tensor]):
                     runner = _get_spv_runner(_arts["spv"], "bias_add", local_size=(64, 1, 1))
                     added_np = runner.run_binary_op_f32(mm_contig.numpy(), bias_bcast.numpy())
                     added = torch.from_numpy(added_np).to(device=mm_out.device, dtype=mm_out.dtype)
-                except Exception:
+                except Exception as exc:
+                    _spv_trace(f"spv fallback (bias_add): {exc}")
                     added = mm_out + bias
             return (torch.relu(added),)
 
@@ -381,7 +389,8 @@ def ugpu_compiler(gm: fx.GraphModule, example_inputs: list[torch.Tensor]):
                     runner = _get_spv_runner(_add_arts["spv"], "vec_add", local_size=(64, 1, 1))
                     got_np = runner.run_binary_op_f32(a_c.numpy(), b_c.numpy())
                     out = torch.from_numpy(got_np).to(device=a.device, dtype=a.dtype)
-                except Exception:
+                except Exception as exc:
+                    _spv_trace(f"spv fallback (vec_add): {exc}")
                     out = a + b
             return (out,)
 
@@ -411,7 +420,8 @@ def ugpu_compiler(gm: fx.GraphModule, example_inputs: list[torch.Tensor]):
                     runner = _get_spv_runner(_mul_arts["spv"], "vec_mul", local_size=(64, 1, 1))
                     got_np = runner.run_binary_op_f32(a_c.numpy(), b_c.numpy())
                     out = torch.from_numpy(got_np).to(device=a.device, dtype=a.dtype)
-                except Exception:
+                except Exception as exc:
+                    _spv_trace(f"spv fallback (vec_mul): {exc}")
                     out = a * b
             return (out,)
 
@@ -439,7 +449,8 @@ def ugpu_compiler(gm: fx.GraphModule, example_inputs: list[torch.Tensor]):
                     runner = _get_spv_runner(_relu_arts["spv"], "vec_relu", local_size=(64, 1, 1))
                     got_np = runner.run_unary_op_f32(x_c.numpy())
                     out = torch.from_numpy(got_np).to(device=x.device, dtype=x.dtype)
-                except Exception:
+                except Exception as exc:
+                    _spv_trace(f"spv fallback (vec_relu): {exc}")
                     out = torch.relu(x)
             return (out,)
 
