@@ -75,6 +75,19 @@ _libcl.clEnqueueReadBuffer.argtypes = [
 ]
 _libcl.clEnqueueReadBuffer.restype = ctypes.c_int
 
+_libcl.clEnqueueWriteBuffer.argtypes = [
+    _command_queue,
+    _mem,
+    ctypes.c_uint,
+    ctypes.c_size_t,
+    ctypes.c_size_t,
+    ctypes.c_void_p,
+    ctypes.c_uint,
+    ctypes.c_void_p,
+    ctypes.c_void_p,
+]
+_libcl.clEnqueueWriteBuffer.restype = ctypes.c_int
+
 _libcl.clFinish.argtypes = [_command_queue]
 _libcl.clFinish.restype = ctypes.c_int
 
@@ -140,6 +153,36 @@ class SpirvProgramRunner:
 
         self.kernel = _libcl.clCreateKernel(self.program, self.kernel_name.encode("utf-8"), ctypes.byref(err))
         _check(err.value, f"clCreateKernel({self.kernel_name})")
+        self._buf_pool: dict[tuple[str, int], _mem] = {}
+
+    def _get_pooled_buffer(self, slot: str, nbytes: int, flags: int, host_ptr=None) -> _mem:
+        key = (slot, int(nbytes))
+        pooled = self._buf_pool.get(key)
+        if pooled is not None:
+            if host_ptr is not None and int(nbytes) > 0:
+                _check(
+                    _libcl.clEnqueueWriteBuffer(
+                        self.queue, pooled, 0, 0, int(nbytes), host_ptr, 0, None, None
+                    ),
+                    f"clEnqueueWriteBuffer({slot})",
+                )
+            return pooled
+
+        err = ctypes.c_int(0)
+        eff_flags = flags | (_CL_MEM_COPY_HOST_PTR if host_ptr is not None and int(nbytes) > 0 else 0)
+        buf = _libcl.clCreateBuffer(self.ctx, eff_flags, max(1, int(nbytes)), host_ptr, ctypes.byref(err))
+        _check(err.value, f"clCreateBuffer({slot})")
+        self._buf_pool[key] = buf
+        return buf
+
+    def clear_buffer_pool(self) -> None:
+        pool = getattr(self, "_buf_pool", None)
+        if not pool:
+            return
+        for buf in pool.values():
+            if buf:
+                _libcl.clReleaseMemObject(buf)
+        pool.clear()
 
     def run_binary_op_f32(self, a: np.ndarray, b: np.ndarray) -> np.ndarray:
         a_f32 = np.ascontiguousarray(a, dtype=np.float32).ravel()
@@ -148,15 +191,11 @@ class SpirvProgramRunner:
             raise ValueError(f"Shape mismatch: {a_f32.shape} vs {b_f32.shape}")
 
         n = int(a_f32.size)
-        nbytes = n * 4
-        err = ctypes.c_int(0)
+        nbytes = max(4, n * 4)
 
-        buf_a = _libcl.clCreateBuffer(self.ctx, _CL_MEM_READ_ONLY | _CL_MEM_COPY_HOST_PTR, nbytes, a_f32.ctypes.data_as(ctypes.c_void_p), ctypes.byref(err))
-        _check(err.value, "clCreateBuffer(a)")
-        buf_b = _libcl.clCreateBuffer(self.ctx, _CL_MEM_READ_ONLY | _CL_MEM_COPY_HOST_PTR, nbytes, b_f32.ctypes.data_as(ctypes.c_void_p), ctypes.byref(err))
-        _check(err.value, "clCreateBuffer(b)")
-        buf_out = _libcl.clCreateBuffer(self.ctx, _CL_MEM_WRITE_ONLY, nbytes, None, ctypes.byref(err))
-        _check(err.value, "clCreateBuffer(out)")
+        buf_a = self._get_pooled_buffer("bin_a", nbytes, _CL_MEM_READ_ONLY, a_f32.ctypes.data_as(ctypes.c_void_p))
+        buf_b = self._get_pooled_buffer("bin_b", nbytes, _CL_MEM_READ_ONLY, b_f32.ctypes.data_as(ctypes.c_void_p))
+        buf_out = self._get_pooled_buffer("bin_out", nbytes, _CL_MEM_WRITE_ONLY, None)
 
         try:
             arg_a = _mem(buf_a)
@@ -186,21 +225,16 @@ class SpirvProgramRunner:
             _check(_libcl.clFinish(self.queue), "clFinish")
             return out_f32.reshape(a.shape)
         finally:
-            _libcl.clReleaseMemObject(buf_out)
-            _libcl.clReleaseMemObject(buf_b)
-            _libcl.clReleaseMemObject(buf_a)
+            pass
 
 
     def run_unary_op_f32(self, x: np.ndarray) -> np.ndarray:
         x_f32 = np.ascontiguousarray(x, dtype=np.float32).ravel()
         n = int(x_f32.size)
-        nbytes = n * 4
-        err = ctypes.c_int(0)
+        nbytes = max(4, n * 4)
 
-        buf_x = _libcl.clCreateBuffer(self.ctx, _CL_MEM_READ_ONLY | _CL_MEM_COPY_HOST_PTR, nbytes, x_f32.ctypes.data_as(ctypes.c_void_p), ctypes.byref(err))
-        _check(err.value, "clCreateBuffer(x)")
-        buf_out = _libcl.clCreateBuffer(self.ctx, _CL_MEM_WRITE_ONLY, nbytes, None, ctypes.byref(err))
-        _check(err.value, "clCreateBuffer(out)")
+        buf_x = self._get_pooled_buffer("un_x", nbytes, _CL_MEM_READ_ONLY, x_f32.ctypes.data_as(ctypes.c_void_p))
+        buf_out = self._get_pooled_buffer("un_out", nbytes, _CL_MEM_WRITE_ONLY, None)
 
         try:
             arg_x = _mem(buf_x)
@@ -228,10 +262,10 @@ class SpirvProgramRunner:
             _check(_libcl.clFinish(self.queue), "clFinish")
             return out_f32.reshape(x.shape)
         finally:
-            _libcl.clReleaseMemObject(buf_out)
-            _libcl.clReleaseMemObject(buf_x)
+            pass
 
     def close(self) -> None:
+        self.clear_buffer_pool()
         if getattr(self, "kernel", None):
             _libcl.clReleaseKernel(self.kernel)
             self.kernel = None
