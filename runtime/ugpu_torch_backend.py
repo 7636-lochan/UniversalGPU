@@ -287,11 +287,19 @@ def compile_kernel_artifacts(cu_source: str, target: str = "both") -> dict[str, 
     amd_o = Path(f"{base}.amd.o")
     spv_path = base.with_suffix(".spv")
 
-    need_amd = target in ("amd", "both") and not amd_o.exists()
-    need_spv = target in ("intel", "both") and not spv_path.exists()
-    if not cu_path.exists() or need_amd or need_spv:
+    def _non_empty(path: Path) -> bool:
+        return path.is_file() and path.stat().st_size > 0
+
+    need_amd = target in ("amd", "both") and not _non_empty(amd_o)
+    need_spv = target in ("intel", "both") and not _non_empty(spv_path)
+    if not _non_empty(cu_path) or need_amd or need_spv:
         cu_path.write_text(cu_source, encoding="utf-8")
         subprocess.run([str(UGPU_CC), str(cu_path), target], check=True)
+
+    if target in ("amd", "both") and not _non_empty(amd_o):
+        raise RuntimeError(f"Missing or empty AMD artifact: {amd_o}")
+    if target in ("intel", "both") and not _non_empty(spv_path):
+        raise RuntimeError(f"Missing or empty SPIR-V artifact: {spv_path}")
 
     return {
         "cu": cu_path,
@@ -333,6 +341,33 @@ def ugpu_compiler(gm: fx.GraphModule, example_inputs: list[torch.Tensor]):
             return (res if res is not None else (x @ y),)
 
         return run_mm
+
+    if (
+        len(call_fns) == 2
+        and call_fns[0].target in ADD_TARGETS
+        and _is_relu_target(call_fns[1].target)
+        and len(example_inputs) == 2
+    ):
+        print("[ugpu backend] routing add+relu -> compiled add_relu artifacts + spv")
+        _add_relu_arts = compile_kernel_artifacts(
+            "extern \"C\" __global__ void add_relu(const float* a, const float* b, float* out, int n) { int i = blockIdx.x * blockDim.x + threadIdx.x; if (i < n) { float v = a[i] + b[i]; out[i] = v > 0.0f ? v : 0.0f; } }\n",
+            target="both",
+        )
+        print(f"[ugpu backend] compiled add+relu artifacts: amd={_add_relu_arts['amd_o'].name} spv={_add_relu_arts['spv'].name}")
+
+        def run_add_relu(a: torch.Tensor, b: torch.Tensor):
+            a_c = a.detach().cpu().contiguous().float()
+            b_c = b.detach().cpu().contiguous().float()
+            try:
+                runner = _get_spv_runner(_add_relu_arts["spv"], "add_relu", local_size=(64, 1, 1))
+                added_np = runner.run_binary_op_f32(a_c.numpy(), b_c.numpy())
+                out = torch.relu(torch.from_numpy(added_np).to(device=a.device, dtype=torch.float32))
+            except Exception as exc:
+                _spv_trace(f"spv fallback (add+relu): {exc}")
+                out = torch.relu(a + b)
+            return (out.to(dtype=a.dtype),)
+
+        return run_add_relu
 
     if (
         len(call_fns) == 2

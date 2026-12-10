@@ -45,6 +45,7 @@ def main():
     fn_sub = torch.compile(lambda x, y: x - y, backend="ugpu")
     fn_div = torch.compile(lambda x, y: x / y, backend="ugpu")
     fn_relu = torch.compile(lambda x: torch.relu(x), backend="ugpu")
+    fn_add_relu = torch.compile(lambda x, y: torch.relu(x + y), backend="ugpu")
     fn_mm_add = torch.compile(lambda u, v, w: (u @ v) + w, backend="ugpu")
     fn_mm_relu = torch.compile(lambda u, v, w: torch.relu((u @ v) + w), backend="ugpu")
 
@@ -53,6 +54,7 @@ def main():
     _bench_route("sub (130,)", fn_sub, (a_1d, b_1d), lambda x, y: x - y)
     _bench_route("div (130,)", fn_div, (a_1d, b_1d.abs() + 1.0), lambda x, y: x / y)
     _bench_route("relu (130,)", fn_relu, (a_1d,), lambda x: torch.relu(x))
+    _bench_route("add+relu (130,)", fn_add_relu, (a_1d, b_1d), lambda x, y: torch.relu(x + y))
 
     x_2d = torch.randn(7, 13, dtype=torch.float32)
     y_2d = torch.randn(13, 9, dtype=torch.float32)
