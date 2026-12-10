@@ -344,9 +344,43 @@ def ugpu_compiler(gm: fx.GraphModule, example_inputs: list[torch.Tensor]):
 
     if (
         len(call_fns) == 2
+        and call_fns[0].target in MUL_TARGETS
+        and call_fns[1].target in ADD_TARGETS
+        and len(example_inputs) >= 2
+    ):
+        print("[ugpu backend] routing mul+add -> compiled mul_add artifacts + spv")
+        _mul_add_arts = compile_kernel_artifacts(
+            "extern \"C\" __global__ void mul_add(const float* a, const float* b, const float* c, float* out, int n) { int i = blockIdx.x * blockDim.x + threadIdx.x; if (i < n) { out[i] = a[i] * b[i] + c[i]; } }\n",
+            target="both",
+        )
+        print(f"[ugpu backend] compiled mul+add artifacts: amd={_mul_add_arts['amd_o'].name} spv={_mul_add_arts['spv'].name}")
+
+        def run_mul_add(*args):
+            tensors = [x for x in args if isinstance(x, torch.Tensor)]
+            if len(tensors) < 2:
+                raise ValueError(f"run_mul_add expected at least 2 tensors, got {len(tensors)}")
+            a = tensors[0]
+            b = tensors[1]
+            c = tensors[2] if len(tensors) >= 3 else a
+            a_c = a.detach().cpu().contiguous().float()
+            b_c = b.detach().cpu().expand_as(a_c).contiguous().float()
+            c_c = c.detach().cpu().expand_as(a_c).contiguous().float()
+            try:
+                runner = _get_spv_runner(_mul_add_arts["spv"], "mul_add", local_size=(64, 1, 1))
+                out_np = runner.run_mul_add_f32(a_c.numpy(), b_c.numpy(), c_c.numpy())
+                out = torch.from_numpy(out_np).reshape(a_c.shape).to(device=a.device, dtype=torch.float32)
+            except Exception as exc:
+                _spv_trace(f"spv fallback (mul+add): {exc}")
+                out = a * b + c
+            return (out.to(dtype=a.dtype),)
+
+        return run_mul_add
+
+    if (
+        len(call_fns) == 2
         and call_fns[0].target in ADD_TARGETS
         and _is_relu_target(call_fns[1].target)
-        and len(example_inputs) == 2
+        and sum(1 for t in example_inputs if isinstance(t, torch.Tensor)) >= 2
     ):
         print("[ugpu backend] routing add+relu -> compiled add_relu artifacts + spv")
         _add_relu_arts = compile_kernel_artifacts(
@@ -355,7 +389,11 @@ def ugpu_compiler(gm: fx.GraphModule, example_inputs: list[torch.Tensor]):
         )
         print(f"[ugpu backend] compiled add+relu artifacts: amd={_add_relu_arts['amd_o'].name} spv={_add_relu_arts['spv'].name}")
 
-        def run_add_relu(a: torch.Tensor, b: torch.Tensor):
+        def run_add_relu(*args):
+            tensors = [x for x in args if isinstance(x, torch.Tensor)]
+            if len(tensors) < 2:
+                raise ValueError(f"run_add_relu expected at least 2 tensors, got {len(tensors)}")
+            a, b = tensors[0], tensors[1]
             a_c = a.detach().cpu().contiguous().float()
             b_c = b.detach().cpu().contiguous().float()
             try:
@@ -454,12 +492,16 @@ def ugpu_compiler(gm: fx.GraphModule, example_inputs: list[torch.Tensor]):
 
         return run_matmul_add_relu
 
-    if len(call_fns) == 1 and call_fns[0].target in ADD_TARGETS and len(example_inputs) == 2:
+    if len(call_fns) == 1 and call_fns[0].target in ADD_TARGETS and sum(1 for t in example_inputs if isinstance(t, torch.Tensor)) >= 2:
         print("[ugpu backend] routing single add -> compiled vec_add artifacts + tensor add")
         _add_arts = compile_kernel_artifacts("extern \"C\" __global__ void vec_add(const float* a, const float* b, float* out, int n) { int i = blockIdx.x * blockDim.x + threadIdx.x; if (i < n) { out[i] = a[i] + b[i]; } }\n", target="both")
         print(f"[ugpu backend] compiled add artifacts: amd={_add_arts['amd_o'].name} spv={_add_arts['spv'].name}")
 
-        def run_add(a: torch.Tensor, b: torch.Tensor):
+        def run_add(*args):
+            tensors = [x for x in args if isinstance(x, torch.Tensor)]
+            if len(tensors) < 2:
+                raise ValueError(f"run_add expected at least 2 tensors, got {len(tensors)}")
+            a, b = tensors[0], tensors[1]
             a_c = a.detach().cpu().contiguous().float()
             b_c = b.detach().cpu().contiguous().float()
             n = a_c.numel()
@@ -578,12 +620,16 @@ def ugpu_compiler(gm: fx.GraphModule, example_inputs: list[torch.Tensor]):
 
         return run_div
 
-    if len(call_fns) == 1 and _is_relu_target(call_fns[0].target) and len(example_inputs) == 1:
+    if len(call_fns) == 1 and _is_relu_target(call_fns[0].target) and sum(1 for t in example_inputs if isinstance(t, torch.Tensor)) >= 1:
         print("[ugpu backend] routing single relu -> compiled vec_relu artifacts + tensor relu")
         _relu_arts = compile_kernel_artifacts("extern \"C\" __global__ void vec_relu(const float* x, float* out, int n) { int i = blockIdx.x * blockDim.x + threadIdx.x; if (i < n) { float v = x[i]; out[i] = v > 0.0f ? v : 0.0f; } }\n", target="both")
         print(f"[ugpu backend] compiled relu artifacts: amd={_relu_arts['amd_o'].name} spv={_relu_arts['spv'].name}")
 
-        def run_relu(x: torch.Tensor):
+        def run_relu(*args):
+            tensors = [t for t in args if isinstance(t, torch.Tensor)]
+            if not tensors:
+                raise ValueError("run_relu expected at least 1 tensor")
+            x = tensors[0]
             x_c = x.detach().cpu().contiguous().float()
             n = x_c.numel()
             grid_x = max(1, (n + 255) // 256)

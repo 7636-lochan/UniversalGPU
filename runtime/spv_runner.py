@@ -227,6 +227,54 @@ class SpirvProgramRunner:
         finally:
             pass
 
+    def run_mul_add_f32(self, a: np.ndarray, b: np.ndarray, c: np.ndarray) -> np.ndarray:
+        a_f32 = np.ascontiguousarray(a, dtype=np.float32).ravel()
+        b_f32 = np.ascontiguousarray(b, dtype=np.float32).ravel()
+        c_f32 = np.ascontiguousarray(c, dtype=np.float32).ravel()
+        if not (a_f32.shape == b_f32.shape == c_f32.shape):
+            raise ValueError(f"Shape mismatch: {a_f32.shape}, {b_f32.shape}, {c_f32.shape}")
+
+        n = int(a_f32.size)
+        nbytes = max(4, n * 4)
+
+        buf_a = self._get_pooled_buffer("ma_a", nbytes, _CL_MEM_READ_ONLY, a_f32.ctypes.data_as(ctypes.c_void_p))
+        buf_b = self._get_pooled_buffer("ma_b", nbytes, _CL_MEM_READ_ONLY, b_f32.ctypes.data_as(ctypes.c_void_p))
+        buf_c = self._get_pooled_buffer("ma_c", nbytes, _CL_MEM_READ_ONLY, c_f32.ctypes.data_as(ctypes.c_void_p))
+        buf_out = self._get_pooled_buffer("ma_out", nbytes, _CL_MEM_WRITE_ONLY, None)
+
+        try:
+            arg_a = _mem(buf_a)
+            arg_b = _mem(buf_b)
+            arg_c = _mem(buf_c)
+            arg_out = _mem(buf_out)
+            n_u64 = ctypes.c_uint64(n)
+
+            _check(_libcl.clSetKernelArg(self.kernel, 0, ctypes.sizeof(_mem), ctypes.byref(arg_a)), "clSetKernelArg(0)")
+            _check(_libcl.clSetKernelArg(self.kernel, 1, ctypes.sizeof(_mem), ctypes.byref(arg_b)), "clSetKernelArg(1)")
+            _check(_libcl.clSetKernelArg(self.kernel, 2, ctypes.sizeof(_mem), ctypes.byref(arg_c)), "clSetKernelArg(2)")
+            _check(_libcl.clSetKernelArg(self.kernel, 3, ctypes.sizeof(_mem), ctypes.byref(arg_out)), "clSetKernelArg(3)")
+            _check(_libcl.clSetKernelArg(self.kernel, 4, ctypes.sizeof(ctypes.c_uint64), ctypes.byref(n_u64)), "clSetKernelArg(4)")
+
+            lx, ly, lz = self.local_size
+            gx = max(lx, ((max(1, n) + lx - 1) // lx) * lx)
+            global_work_size = (ctypes.c_size_t * 3)(gx, 1, 1)
+            local_work_size = (ctypes.c_size_t * 3)(lx, ly, lz)
+
+            _check(
+                _libcl.clEnqueueNDRangeKernel(self.queue, self.kernel, 3, None, global_work_size, local_work_size, 0, None, None),
+                "clEnqueueNDRangeKernel",
+            )
+
+            out_f32 = np.empty(n, dtype=np.float32)
+            _check(
+                _libcl.clEnqueueReadBuffer(self.queue, buf_out, 1, 0, nbytes, out_f32.ctypes.data_as(ctypes.c_void_p), 0, None, None),
+                "clEnqueueReadBuffer",
+            )
+            _check(_libcl.clFinish(self.queue), "clFinish")
+            return out_f32.reshape(a.shape)
+        finally:
+            pass
+
 
     def run_unary_op_f32(self, x: np.ndarray) -> np.ndarray:
         x_f32 = np.ascontiguousarray(x, dtype=np.float32).ravel()
