@@ -37,7 +37,6 @@ def main():
     torch.manual_seed(0)
     register_ugpu_backend()
 
-    # Non-multiple-of-64 element counts and 2D matrix shapes
     a_1d = torch.randn(130, dtype=torch.float32)
     b_1d = torch.randn(130, dtype=torch.float32)
 
@@ -46,7 +45,8 @@ def main():
     fn_sub = torch.compile(lambda x, y: x - y, backend="ugpu")
     fn_div = torch.compile(lambda x, y: x / y, backend="ugpu")
     fn_relu = torch.compile(lambda x: torch.relu(x), backend="ugpu")
-    fn_mm = torch.compile(lambda u, v, w: torch.relu(u @ v + w), backend="ugpu")
+    fn_mm_add = torch.compile(lambda u, v, w: (u @ v) + w, backend="ugpu")
+    fn_mm_relu = torch.compile(lambda u, v, w: torch.relu((u @ v) + w), backend="ugpu")
 
     _bench_route("add (130,)", fn_add, (a_1d, b_1d), lambda x, y: x + y)
     _bench_route("mul (130,)", fn_mul, (a_1d, b_1d), lambda x, y: x * y)
@@ -57,11 +57,18 @@ def main():
     x_2d = torch.randn(7, 13, dtype=torch.float32)
     y_2d = torch.randn(13, 9, dtype=torch.float32)
     bias_2d = torch.randn(7, 9, dtype=torch.float32)
+
+    _bench_route(
+        "mm+add 7x13x9",
+        fn_mm_add,
+        (x_2d, y_2d, bias_2d),
+        lambda u, v, w: (u @ v) + w,
+    )
     _bench_route(
         "mm+add+relu 7x13x9",
-        fn_mm,
+        fn_mm_relu,
         (x_2d, y_2d, bias_2d),
-        lambda u, v, w: torch.relu(u @ v + w),
+        lambda u, v, w: torch.relu((u @ v) + w),
     )
 
     print("All SPV backend checks passed.")

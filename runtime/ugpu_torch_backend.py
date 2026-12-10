@@ -335,6 +335,48 @@ def ugpu_compiler(gm: fx.GraphModule, example_inputs: list[torch.Tensor]):
         return run_mm
 
     if (
+        len(call_fns) == 2
+        and call_fns[0].target in MM_TARGETS
+        and call_fns[1].target in ADD_TARGETS
+        and len(example_inputs) == 3
+        and _BRIDGE.available
+    ):
+        print("[ugpu backend] routing matmul+add -> cublasSgemm_v2 + add")
+        _mm_add_arts = compile_kernel_artifacts("extern \"C\" __global__ void bias_add(const float* x, const float* bias, float* out, int n) { int i = blockIdx.x * blockDim.x + threadIdx.x; if (i < n) { out[i] = x[i] + bias[i]; } }\n", target="both")
+        print(f"[ugpu backend] compiled matmul+add artifacts: amd={_mm_add_arts['amd_o'].name} spv={_mm_add_arts['spv'].name}")
+
+        def run_matmul_add(x: torch.Tensor, y: torch.Tensor, bias: torch.Tensor) -> torch.Tensor:
+            mm_out = _BRIDGE.sgemm_row_major(x, y)
+            if mm_out is None or mm_out.shape != (x.shape[0], y.shape[1]):
+                mm_out = x @ y
+            mm_contig = mm_out.detach().cpu().contiguous().float()
+            bias_bcast = bias.detach().cpu().expand_as(mm_contig).contiguous().float()
+            n = mm_contig.numel()
+            grid_x = max(1, (n + 255) // 256)
+            mm_bytes = mm_contig.numel() * mm_contig.element_size()
+            bias_bytes = bias_bcast.numel() * bias_bcast.element_size()
+            out_bytes = mm_bytes
+            with DeviceBuffer(_BRIDGE, mm_bytes) as d_mm, DeviceBuffer(_BRIDGE, bias_bytes) as d_bias, DeviceBuffer(_BRIDGE, out_bytes) as d_out:
+                d_mm.copy_from_tensor(mm_contig)
+                d_bias.copy_from_tensor(bias_bcast)
+                _BRIDGE.dispatch_kernel(
+                    "bias_add",
+                    grid=(grid_x, 1, 1),
+                    block=(256, 1, 1),
+                    args=[d_mm.ptr, d_bias.ptr, d_out.ptr],
+                )
+                try:
+                    runner = _get_spv_runner(_mm_add_arts["spv"], "bias_add", local_size=(64, 1, 1))
+                    got_np = runner.run_binary_op_f32(mm_contig.numpy(), bias_bcast.numpy())
+                    added = torch.from_numpy(got_np).to(device=mm_out.device, dtype=torch.float32)
+                except Exception as exc:
+                    _spv_trace(f"spv fallback (matmul+add): {exc}")
+                    added = mm_out + bias
+            return (added.to(dtype=mm_out.dtype),)
+
+        return run_matmul_add
+
+    if (
         len(call_fns) == 3
         and call_fns[0].target in MM_TARGETS
         and call_fns[1].target in ADD_TARGETS
